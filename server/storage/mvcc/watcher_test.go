@@ -461,6 +461,7 @@ func TestWatcherRequestProgressAll(t *testing.T) {
 	require.Len(t, w.Chan(), cap(w.Chan()))
 	resp := <-w.Chan()
 	require.Equal(t, WatchID(clientv3.InvalidWatchID), resp.WatchID)
+	require.True(t, resp.ProgressAll)
 	require.Equal(t, int64(2), resp.Revision)
 	require.Empty(t, resp.Events)
 	require.Zero(t, resp.CompactRevision)

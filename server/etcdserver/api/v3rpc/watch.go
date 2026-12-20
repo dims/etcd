@@ -123,6 +123,10 @@ func SetProgressReportInterval(newTimeout time.Duration) {
 // ctrl requests are infrequent.
 const ctrlStreamBufLen = 16
 
+// progressAllMarker records the position of a stream-wide progress reply
+// among control responses. It is never sent to the client.
+var progressAllMarker = &pb.WatchResponse{}
+
 // serverWatchStream is an etcd server side stream. It receives requests
 // from client side gRPC stream. It receives watch events from mvcc.WatchStream,
 // and creates responses that forwarded to gRPC stream.
@@ -395,8 +399,15 @@ func (sws *serverWatchStream) recvLoop() error {
 		case *pb.WatchRequest_ProgressRequest:
 			if uv.ProgressRequest != nil {
 				sws.mu.Lock()
-				sws.watchStream.RequestProgressAll()
+				queued := sws.watchStream.RequestProgressAll()
 				sws.mu.Unlock()
+				if queued {
+					select {
+					case sws.ctrlStream <- progressAllMarker:
+					case <-sws.closec:
+						return nil
+					}
+				}
 			}
 		default:
 			// we probably should not shutdown the entire stream when
@@ -430,11 +441,26 @@ func (sws *serverWatchStream) sendLoop() {
 		}
 	}()
 
+	// Progress must follow earlier events and creates, and precede later creates.
+	// Pause whichever queue reaches the progress reply or its marker first
+	// until the other catches up. A nil channel disables its select case.
+	watchChan, ctrlChan := sws.watchStream.Chan(), sws.ctrlStream
+	heldProgress := make(chan mvcc.WatchResponse, 1)
+
 	for {
 		select {
-		case wresp, ok := <-sws.watchStream.Chan():
+		case wresp, ok := <-watchChan:
 			if !ok {
 				return
+			}
+
+			if wresp.ProgressAll {
+				if ctrlChan != nil {
+					heldProgress <- wresp
+					watchChan = nil
+					continue
+				}
+				watchChan, ctrlChan = sws.watchStream.Chan(), sws.ctrlStream
 			}
 
 			start := time.Now()
@@ -511,9 +537,17 @@ func (sws *serverWatchStream) sendLoop() {
 			watchSendLoopWatchStreamDuration.Observe(totalDur.Seconds())
 			watchSendLoopWatchStreamDurationPerEvent.Observe(totalDur.Seconds() / float64(len(evs)))
 
-		case c, ok := <-sws.ctrlStream:
+		case c, ok := <-ctrlChan:
 			if !ok {
 				return
+			}
+			if c == progressAllMarker {
+				ctrlChan = nil
+				if watchChan == nil {
+					// Send the held reply through the regular watch path.
+					watchChan = heldProgress
+				}
+				continue
 			}
 			start := time.Now()
 			if err := sws.gRPCStream.Send(c); err != nil {
