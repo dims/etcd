@@ -17,7 +17,10 @@ package naming_test
 import (
 	"bytes"
 	"fmt"
+	"net/url"
+	"slices"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +29,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	testpb "google.golang.org/grpc/interop/grpc_testing"
+	gresolver "google.golang.org/grpc/resolver"
 
 	"go.etcd.io/etcd/client/v3/naming/endpoints"
 	"go.etcd.io/etcd/client/v3/naming/resolver"
@@ -186,4 +190,71 @@ func TestEtcdEndpointManager(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, epts, 1)
 	assert.Len(t, eptsOther, 1)
+}
+
+// recordingClientConn keeps the addresses of the last state from the resolver.
+type recordingClientConn struct {
+	gresolver.ClientConn
+	mu    sync.Mutex
+	addrs []string
+}
+
+func (cc *recordingClientConn) UpdateState(s gresolver.State) error {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	cc.addrs = nil
+	for _, ep := range s.Endpoints {
+		cc.addrs = append(cc.addrs, ep.Addresses[0].Addr)
+	}
+	return nil
+}
+
+// equal reports whether the last state has exactly these addresses.
+func (cc *recordingClientConn) equal(addrs ...string) bool {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	return slices.Equal(cc.addrs, addrs)
+}
+
+// TestEtcdGrpcResolverRewatch ensures that the resolver follows the endpoints
+// after its watch ends, also when the new list of the endpoints is empty.
+func TestEtcdGrpcResolverRewatch(t *testing.T) {
+	integration.BeforeTest(t)
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1, UseBridge: true})
+	defer clus.Terminate(t)
+	c := clus.Client(0)
+
+	em, err := endpoints.NewManager(c, "foo")
+	require.NoError(t, err)
+	require.NoError(t, em.AddEndpoint(t.Context(), "foo/e1", endpoints.Endpoint{Addr: "e1"}))
+
+	b, err := resolver.NewBuilder(c)
+	require.NoError(t, err)
+	cc := &recordingClientConn{}
+	r, err := b.Build(gresolver.Target{URL: url.URL{Path: "/foo"}}, cc, gresolver.BuildOptions{})
+	require.NoError(t, err)
+	defer r.Close()
+	require.Eventually(t, func() bool { return cc.equal("e1") }, 10*time.Second, 10*time.Millisecond)
+
+	// Compact past the start revision of the idle endpoint watch. The watch
+	// fails when the client resumes it after the reconnect.
+	endWatch := func() {
+		_, perr := c.Put(t.Context(), "bar", "")
+		require.NoError(t, perr)
+		resp, perr := c.Put(t.Context(), "bar", "")
+		require.NoError(t, perr)
+		_, perr = c.Compact(t.Context(), resp.Header.Revision)
+		require.NoError(t, perr)
+		clus.Members[0].Bridge().DropConnections()
+		integration.WaitClientV3(t, c)
+	}
+
+	endWatch()
+	require.NoError(t, em.AddEndpoint(t.Context(), "foo/e2", endpoints.Endpoint{Addr: "e2"}))
+	require.NoError(t, em.DeleteEndpoint(t.Context(), "foo/e1"))
+	require.Eventually(t, func() bool { return cc.equal("e2") }, 10*time.Second, 10*time.Millisecond)
+
+	endWatch()
+	require.NoError(t, em.DeleteEndpoint(t.Context(), "foo/e2"))
+	require.Eventually(t, func() bool { return cc.equal() }, 10*time.Second, 10*time.Millisecond)
 }

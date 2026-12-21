@@ -18,7 +18,9 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
+	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	gresolver "google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/status"
@@ -43,14 +45,18 @@ func (b builder) Build(target gresolver.Target, cc gresolver.ClientConn, opts gr
 		target: endpoint,
 		cc:     cc,
 	}
-	r.ctx, r.cancel = context.WithCancel(context.Background())
 
 	em, err := endpoints.NewManager(r.c, r.target)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "resolver: failed to new endpoint manager: %s", err)
 	}
+	r.em = em
+	// Closing the etcd client must also stop the resolver, or rewatch would
+	// retry forever.
+	r.ctx, r.cancel = context.WithCancel(r.c.Ctx())
 	r.wch, err = em.NewWatchChannel(r.ctx)
 	if err != nil {
+		r.cancel()
 		return nil, status.Errorf(codes.Internal, "resolver: failed to new watch channer: %s", err)
 	}
 
@@ -72,6 +78,7 @@ type resolver struct {
 	c      *clientv3.Client
 	target string
 	cc     gresolver.ClientConn
+	em     endpoints.Manager
 	wch    endpoints.WatchChannel
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -88,7 +95,12 @@ func (r *resolver) watch() {
 			return
 		case ups, ok := <-r.wch:
 			if !ok {
-				return
+				// The endpoint watch ended, for example because its start
+				// revision was compacted. Updates may be lost, so list again.
+				if ups, ok = r.rewatch(); !ok {
+					return
+				}
+				clear(allUps)
 			}
 
 			for _, up := range ups {
@@ -102,6 +114,33 @@ func (r *resolver) watch() {
 
 			eps := convertToGRPCEndpoint(allUps)
 			r.cc.UpdateState(gresolver.State{Endpoints: eps})
+		}
+	}
+}
+
+// rewatch starts a new endpoint watch and returns the endpoints of its list.
+// It returns false when the resolver or its etcd client is closed.
+func (r *resolver) rewatch() ([]*endpoints.Update, bool) {
+	for {
+		// The cause of the failure can remain, so wait between attempts.
+		select {
+		case <-r.ctx.Done():
+			return nil, false
+		case <-time.After(time.Second):
+		}
+		wch, err := r.em.NewWatchChannel(r.ctx)
+		if err != nil {
+			r.c.GetLogger().Warn("failed to restart the endpoint watch", zap.String("target", r.target), zap.Error(err))
+			continue
+		}
+		r.wch = wch
+		// NewWatchChannel has already queued a non-empty list. An empty list
+		// sends nothing, but it must still replace the old endpoints.
+		select {
+		case ups := <-wch:
+			return ups, true
+		default:
+			return nil, true
 		}
 	}
 }
